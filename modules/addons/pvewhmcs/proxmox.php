@@ -44,6 +44,11 @@ class PVE2_API {
 		if (empty($hostname) || empty($username) || empty($realm) || empty($password) || empty($port)) {
 			throw new PVE2_Exception("PVE2 API: Hostname/Username/Realm/Password/Port required for PVE2_API object constructor.", 1);
 		}
+		// Accept "user@realm" in the username and derive the realm from it,
+		// so a PVE-realm API user works without changing the caller.
+		if (strpos($username, '@') !== false) {
+			list($username, $realm) = explode('@', $username, 2);
+		}
 		// Check hostname resolves.
 		if (gethostbyname($hostname) == $hostname && !filter_var($hostname, FILTER_VALIDATE_IP)) {
 			// Fallback: check for IPv6 (AAAA) records if IPv4 lookup failed
