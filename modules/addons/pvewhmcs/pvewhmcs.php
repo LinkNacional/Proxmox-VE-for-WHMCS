@@ -31,6 +31,9 @@ define( 'pvewhmcs_BASEURL', 'addonmodules.php?module=pvewhmcs' );
 // DEP: Require the PHP API Class to interact with Proxmox VE
 require_once('proxmox.php');
 
+// DEP: Addon settings helpers (TLS verification toggle)
+require_once(__DIR__ . '/settings.php');
+
 // CONFIG: Declare key options to the WHMCS Addon Module framework.
 function pvewhmcs_config() {
 	$configarray = array(
@@ -45,7 +48,7 @@ function pvewhmcs_config() {
 
 // VERSION: also stored in repo/version (for update-available checker)
 function pvewhmcs_version(){
-	return "1.3.5";
+	return "1.3.6";
 }
 
 // WHMCS MODULE: ACTIVATION of the ADDON MODULE
@@ -151,6 +154,18 @@ function pvewhmcs_upgrade($vars) {
 				);
 			}
 	    }
+	}
+
+	// SQL Operations for v1.3.6 version
+	if (version_compare($currentlyInstalledVersion, '1.3.6', 'lt')) {
+		$schema = Capsule::schema();
+
+		// Add the column "verify_ssl" to the mod_pvewhmcs table
+		if (!$schema->hasColumn('mod_pvewhmcs', 'verify_ssl')) {
+			$schema->table('mod_pvewhmcs', function ($table) {
+				$table->boolean('verify_ssl')->default(0)->after('debug_mode');
+			});
+		}
 	}
 }
 
@@ -345,7 +360,7 @@ function pvewhmcs_output($vars) {
 			$serverlabel    = !empty($pve->name) ? $pve->name : ('Server #' . $pve->id);
 
 			// Login + get cluster/resources
-			$proxmox = new PVE2_API($serverip, $serverusername, "pam", $serverpassword['password']);
+			$proxmox = new PVE2_API($serverip, $serverusername, "pam", $serverpassword['password'], 8006, pvewhmcs_verify_ssl());
 			if (!$proxmox->login()) {
 				echo '<div class="alert alert-danger">Unable to log in to PVE API on ' . htmlspecialchars($serverip) . '. Check credentials, connectivity & configurations.</div><center><img src="../modules/addons/pvewhmcs/img/forbidden.png"><br><a href="https://github.com/The-Network-Crew/Proxmox-VE-for-WHMCS" target="_blank"><img src="../modules/addons/pvewhmcs/img/logo-stacked.png" style="max-height:150px;"></a></center>';
 				continue;
@@ -499,7 +514,7 @@ function pvewhmcs_output($vars) {
 			$serverusername = $pve->username;
 			$serverlabel    = !empty($pve->name) ? $pve->name : ('Server #' . $pve->id);
 
-			$proxmox = new PVE2_API($serverip, $serverusername, "pam", $serverpassword['password']);
+			$proxmox = new PVE2_API($serverip, $serverusername, "pam", $serverpassword['password'], 8006, pvewhmcs_verify_ssl());
 			if (!$proxmox->login()) {
 				echo '<div class="alert alert-danger">Unable to log in to PVE API on ' . htmlspecialchars($serverip) . '. Check credentials, connectivity & configurations.</div><center><img src="../modules/addons/pvewhmcs/img/forbidden.png"><br><a href="https://github.com/The-Network-Crew/Proxmox-VE-for-WHMCS" target="_blank"><img src="../modules/addons/pvewhmcs/img/logo-stacked.png" style="max-height:150px;"></a></center>';
 				continue;
@@ -811,6 +826,18 @@ function pvewhmcs_output($vars) {
 		</td>
 	</tr>
 	<tr>
+		<td style="padding:15px 0;border-bottom:1px solid #eee;vertical-align:top;">
+			<label style="font-weight:600;color:#333;">Verify TLS</label>
+		</td>
+		<td style="padding:15px 0;border-bottom:1px solid #eee;">
+			<label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
+				<input type="checkbox" name="verify_ssl" value="1" '. ($config->verify_ssl=="1" ? "checked" : "") .' style="width:18px;height:18px;">
+				<span style="font-size:14px;color:#333;">Verify the Proxmox VE certificate on every API request</span>
+			</label>
+			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Requires a valid certificate whose SAN covers the hostname configured in WHMCS &gt; Servers; a self-signed certificate or an IP-only setup will fail to connect. Leave disabled until the certificate is verified.</p>
+		</td>
+	</tr>
+	<tr>
 		<td style="padding:15px 0;vertical-align:top;">
 			<label style="font-weight:600;color:#333;">Debug Mode</label>
 		</td>
@@ -856,7 +883,7 @@ function pvewhmcs_output($vars) {
 	            throw new Exception('Could not decrypt Proxmox server password.');
 	        }
 
-	        $proxmox = new PVE2_API($pve->ipaddress, $pve->username, "pam", $serverpassword);
+	        $proxmox = new PVE2_API($pve->ipaddress, $pve->username, "pam", $serverpassword, 8006, pvewhmcs_verify_ssl());
 	        if (!$proxmox->login()) {
 	            throw new Exception('Unable to log in to PVE API on ' . htmlspecialchars($pve->ipaddress) . '. Check credentials, connectivity & configurations.');
 	        }
@@ -1092,7 +1119,8 @@ function save_config() {
 					[
 						'vnc_secret' => $_POST['vnc_secret'],
 						'start_vmid' => $_POST['start_vmid'],
-						'debug_mode' => $_POST['debug_mode'],
+						'debug_mode' => isset($_POST['debug_mode']) ? 1 : 0,
+						'verify_ssl' => isset($_POST['verify_ssl']) ? 1 : 0,
 					]
 				);
 			}
