@@ -1158,7 +1158,7 @@ function save_config() {
 	}
 	try {
 		Capsule::connection()->transaction(
-			function ($connectionManager)
+			function ($connectionManager) use ($vnc_secret_value)
 			{
 				/** @var \Illuminate\Database\Connection $connectionManager */
 				$connectionManager->table('mod_pvewhmcs')->update(
