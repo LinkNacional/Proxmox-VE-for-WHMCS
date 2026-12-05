@@ -1742,10 +1742,15 @@ function pvewhmcs_apply_firewall_group($proxmox, $node, $vmid, $vtype) {
 	}
 	$base = '/nodes/' . $node . '/' . $vtype . '/' . $vmid . '/firewall';
 	try {
+		// The datacenter default is policy_in=DROP, which with only outbound
+		// rules in the group would leave the guest unreachable. Accept inbound
+		// at the guest policy (the group still filters what it lists).
 		$proxmox->put($base . '/options', array(
 			'enable' => 1,
 			'macfilter' => 1,
 			'ipfilter' => 1,
+			'policy_in' => 'ACCEPT',
+			'policy_out' => 'ACCEPT',
 		));
 		foreach ($proxmox->get($base . '/rules') as $rule) {
 			if (isset($rule['type'], $rule['action']) && $rule['type'] === 'group' && $rule['action'] === $group) {
