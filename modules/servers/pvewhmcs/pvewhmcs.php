@@ -610,7 +610,7 @@ function pvewhmcs_find_next_available_vmid($proxmox, $node, $start_vmid) {
 		try {
 			// Ask Proxmox if this specific VMID is available
 			// If available, it returns the same VMID; if not, it throws an error
-			$resp = $proxmox->get('/cluster/nextid', ['vmid' => $vmid]);
+			$resp = $proxmox->get('/cluster/nextid?vmid=' . (int) $vmid);
 			$data = (is_array($resp) && array_key_exists('data', $resp)) ? $resp['data'] : $resp;
 
 			// Proxmox confirmed this VMID is available
