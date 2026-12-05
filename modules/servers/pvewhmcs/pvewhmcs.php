@@ -107,7 +107,28 @@ function pvewhmcs_ConfigOptions() {
 }
 
 // PVE API FUNCTION: Create the Service on the Hypervisor
+// Release the reserved IPv4 when provisioning fails before the guest exists,
+// so a failed create does not burn an address.
 function pvewhmcs_CreateAccount($params) {
+	try {
+		$result = pvewhmcs_CreateAccount_inner($params);
+		if ($result !== true) {
+			$guest = Capsule::table('mod_pvewhmcs_vms')->where('id', $params['serviceid'])->first();
+			if ($guest === null) {
+				pvewhmcs_release_ip($params['serviceid']);
+			}
+		}
+		return $result;
+	} catch (\Throwable $e) {
+		$guest = Capsule::table('mod_pvewhmcs_vms')->where('id', $params['serviceid'])->first();
+		if ($guest === null) {
+			pvewhmcs_release_ip($params['serviceid']);
+		}
+		throw $e;
+	}
+}
+
+function pvewhmcs_CreateAccount_inner($params) {
 	// Make sure "WHMCS Admin > Products/Services > Proxmox-based Service -> Plan + Pool" are set. Else, fail early. (Issue #36)
 	if (!isset($params['configoption1'], $params['configoption2'])) {
 		throw new Exception("PVEWHMCS Error: Missing Config. Service/Product WHMCS Config not saved (Plan/Pool not assigned to WHMCS Service type). Check Support/Health tab in Module Config for info. Quick and easy fix.");
