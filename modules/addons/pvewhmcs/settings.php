@@ -31,4 +31,23 @@ if (!function_exists('pvewhmcs_verify_ssl')) {
 	}
 }
 
+
+// SETTING: Proxmox firewall security group applied to provisioned guests.
+// Empty means "do not attach a security group".
+if (!function_exists('pvewhmcs_firewall_group')) {
+	function pvewhmcs_firewall_group() {
+		try {
+			if (!class_exists('\Illuminate\Database\Capsule\Manager')) {
+				return '';
+			}
+			$group = \Illuminate\Database\Capsule\Manager::table('mod_pvewhmcs')
+				->where('id', '1')
+				->value('firewall_group');
+			return trim((string) $group);
+		} catch (\Exception $e) {
+			return '';
+		}
+	}
+}
+
 ?>

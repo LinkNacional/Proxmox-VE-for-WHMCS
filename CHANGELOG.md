@@ -1,6 +1,17 @@
 # Changelog
 All notable changes to Proxmox VE for WHMCS will be documented in this file.
 
+## [1.3.7] - 2026-12-05 - _"MAC/IP e firewall"_
+
+### 🚀 Feature
+- IPv4 Pools: optional MAC address per IPv4, applied to the guest's net0 on create (QEMU positional, LXC hwaddr)
+- Firewall: optional Proxmox security group (Addons > Config), enabled with MAC and IP filtering on new guests
+- Plans: disk size is applied to cloned QEMU guests via resize
+
+### 🐛 Bug Fix
+- Terminate: the reserved IPv4 is released back to the pool
+- VMID: the /cluster/nextid probe now passes vmid as a query parameter
+
 ## [1.3.6] - 2026-12-04 - _"TLS Toggle"_
 
 ### 🚀 Feature

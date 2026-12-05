@@ -34,6 +34,9 @@ require_once('proxmox.php');
 // DEP: Addon settings helpers (TLS verification toggle)
 require_once(__DIR__ . '/settings.php');
 
+// DEP: MAC address helper for IPv4 pool entries
+require_once(__DIR__ . '/Ipv4/Mac.php');
+
 // CONFIG: Declare key options to the WHMCS Addon Module framework.
 function pvewhmcs_config() {
 	$configarray = array(
@@ -48,7 +51,7 @@ function pvewhmcs_config() {
 
 // VERSION: also stored in repo/version (for update-available checker)
 function pvewhmcs_version(){
-	return "1.3.6";
+	return "1.3.7";
 }
 
 // WHMCS MODULE: ACTIVATION of the ADDON MODULE
@@ -164,6 +167,25 @@ function pvewhmcs_upgrade($vars) {
 		if (!$schema->hasColumn('mod_pvewhmcs', 'verify_ssl')) {
 			$schema->table('mod_pvewhmcs', function ($table) {
 				$table->boolean('verify_ssl')->default(0)->after('debug_mode');
+			});
+		}
+	}
+
+	// SQL Operations for v1.3.7 version
+	if (version_compare($currentlyInstalledVersion, '1.3.7', 'lt')) {
+		$schema = Capsule::schema();
+
+		// Optional MAC address bound to an IPv4 entry (MAC/IP enforcement)
+		if (!$schema->hasColumn('mod_pvewhmcs_ip_addresses', 'mac')) {
+			$schema->table('mod_pvewhmcs_ip_addresses', function ($table) {
+				$table->string('mac', 17)->nullable()->after('mask');
+			});
+		}
+
+		// Optional Proxmox firewall security group applied to new guests
+		if (!$schema->hasColumn('mod_pvewhmcs', 'firewall_group')) {
+			$schema->table('mod_pvewhmcs', function ($table) {
+				$table->string('firewall_group', 64)->nullable()->after('verify_ssl');
 			});
 		}
 	}
@@ -838,6 +860,15 @@ function pvewhmcs_output($vars) {
 		</td>
 	</tr>
 	<tr>
+		<td style="padding:15px 0;border-bottom:1px solid #eee;vertical-align:top;">
+			<label style="font-weight:600;color:#333;">Firewall Group</label>
+		</td>
+		<td style="padding:15px 0;border-bottom:1px solid #eee;">
+			<input type="text" style="width:100%;max-width:300px;padding:8px 12px;border:1px solid #ddd;border-radius:4px;font-size:14px;" name="firewall_group" value="' . htmlspecialchars((string) $config->firewall_group) . '">
+			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Proxmox security group (cluster firewall) attached to every guest created by this module, e.g. <code style="background:#f4f0f7;padding:2px 6px;border-radius:3px;color:#5c3d7a;">vps-padrao</code>. Empty disables it. The guest firewall is enabled with MAC and IP filtering when a group is set.</p>
+		</td>
+	</tr>
+	<tr>
 		<td style="padding:15px 0;vertical-align:top;">
 			<label style="font-weight:600;color:#333;">Debug Mode</label>
 		</td>
@@ -1121,6 +1152,7 @@ function save_config() {
 						'start_vmid' => $_POST['start_vmid'],
 						'debug_mode' => isset($_POST['debug_mode']) ? 1 : 0,
 						'verify_ssl' => isset($_POST['verify_ssl']) ? 1 : 0,
+						'firewall_group' => isset($_POST['firewall_group']) ? trim($_POST['firewall_group']) : '',
 					]
 				);
 			}
@@ -2302,10 +2334,23 @@ function add_ip_2_pool() {
 	IPv4 prefix with CIDR e.g. 172.16.255.230/27, or for single /32 address don\'t use CIDR
 	</td>
 	</tr>
+	<tr>
+	<td class="fieldlabel">MAC Address</td>
+	<td class="fieldarea">
+	<input type="text" name="macaddress"/>
+	Optional. Bound to a single IPv4 address (ignored for CIDR blocks). Use the MAC required by the network provider, e.g. AA:BB:CC:DD:EE:FF
+	</td>
+	</tr>
 	</table>
 	<input type="submit" name="assignIP2pool" value="Add"/>
 	</form>';
 	if (isset($_POST['assignIP2pool'])) {
+		// Optional MAC, only meaningful for a single address
+		$macAddress = null;
+		if (!empty($_POST['macaddress'])) {
+			$macObj = Ipv4_Mac::fromString($_POST['macaddress']);
+			$macAddress = $macObj->toString();
+		}
 			// check if single IP address
 		if ((strpos($_POST['ipblock'],'/'))!=false) {
 			$subnet=Ipv4_Subnet::fromString($_POST['ipblock']);
@@ -2329,6 +2374,7 @@ function add_ip_2_pool() {
 						'pool_id' => $_POST['pool_id'],
 						'ipaddress' => $_POST['ipblock'],
 						'mask' => '255.255.255.255',
+						'mac' => $macAddress,
 					]
 				);
 			}
@@ -2348,6 +2394,7 @@ function list_ips() {
             <tr>
                 <th>IPv4 Address</th>
                 <th>Subnet Mask</th>
+                <th>MAC Address</th>
                 <th>Action</th>
             </tr>';
 
@@ -2364,6 +2411,7 @@ function list_ips() {
         echo '<tr>
                 <td>' . $ip->ipaddress . '</td>
                 <td>' . $ip->mask . '</td>
+                <td>' . (!empty($ip->mac) ? htmlspecialchars($ip->mac) : '-') . '</td>
                 <td>';
 
         if ($service) {

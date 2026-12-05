@@ -133,7 +133,7 @@ function pvewhmcs_CreateAccount($params) {
 
 	// Select an IP Address from Pool
 	$result = Capsule::select(
-    'SELECT i.ipaddress, i.mask, p.gateway 
+    'SELECT i.ipaddress, i.mask, i.mac, p.gateway 
      FROM mod_pvewhmcs_ip_addresses i 
      INNER JOIN mod_pvewhmcs_ip_pools p ON (i.pool_id = p.id AND p.id = :pool_id) 
      WHERE i.ipaddress NOT IN (
@@ -307,11 +307,47 @@ function pvewhmcs_CreateAccount($params) {
 					$cloned_tweaks['cipassword'] = $params['customfields']['Password'];
 				}
 
+				// MAC/IP binding: keep the rest of the template's net0 and swap only the MAC.
+				if (!empty($ip->mac)) {
+					$live_cfg = $proxmox->get('/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/config');
+					$net0 = isset($live_cfg['net0']) ? $live_cfg['net0'] : '';
+					if ($net0 !== '') {
+						$parts = explode(',', $net0);
+						if (strpos($parts[0], '=') !== false) {
+							list($net_model, ) = explode('=', $parts[0], 2);
+							$parts[0] = $net_model . '=' . $ip->mac;
+						} else {
+							$parts[0] = $parts[0] . '=' . $ip->mac;
+						}
+						$cloned_tweaks['net0'] = implode(',', $parts);
+					} else {
+						$cloned_tweaks['net0'] = 'virtio=' . $ip->mac . ',bridge=' . $plan->bridge . $plan->vmbr;
+					}
+				}
+
 				// Apply VM configuration on the node where the VM was cloned
 				$proxmox->post(
 					'/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/config',
 					$cloned_tweaks
 				);
+
+				// Plan disk size: cloned VMs keep the template's disk unless resized.
+				if (!empty($plan->disk)) {
+					$live_cfg = $proxmox->get('/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/config');
+					foreach (array('scsi0', 'virtio0', 'sata0', 'ide0') as $disk_key) {
+						if (empty($live_cfg[$disk_key]) || !preg_match('/size=(\d+)([MG])/i', $live_cfg[$disk_key], $m)) {
+							continue;
+						}
+						$current_gb = ($m[2] === 'G') ? (int) $m[1] : (int) ceil($m[1] / 1024);
+						if ((int) $plan->disk > $current_gb) {
+							$proxmox->put('/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/resize', array('disk' => $disk_key, 'size' => (int) $plan->disk . 'G'));
+						}
+						break;
+					}
+				}
+
+				// Firewall security group (MAC/IP filtering) for the new guest
+				pvewhmcs_apply_firewall_group($proxmox, $template_node, $vm_settings['newid'], 'qemu');
 
 				// Start the VM only if onboot is enabled
 				if (!empty($plan->onboot)) {
@@ -344,6 +380,9 @@ function pvewhmcs_CreateAccount($params) {
 			$vm_settings['bwlimit'] = $plan->diskio;
 			$vm_settings['nameserver'] = '208.67.222.222 64.6.64.6';
 			$vm_settings['net0'] = 'name=eth0,bridge=' . $plan->bridge . $plan->vmbr . ',ip=' . $ip->ipaddress . '/' . mask2cidr($ip->mask) . ',gw=' . $ip->gateway . ',rate=' . $plan->netrate;
+			if (!empty($ip->mac)) {
+				$vm_settings['net0'] .= ',hwaddr=' . $ip->mac;
+			}
 			if (!empty($plan->ipv6) && $plan->ipv6 != '0') {
 				// Standard prep for the 2nd int.
 				$vm_settings['net1'] = 'name=eth1,bridge=' . $plan->bridge . $plan->vmbr . ',rate=' . $plan->netrate;
@@ -420,7 +459,14 @@ function pvewhmcs_CreateAccount($params) {
 
 			// NET: Config specifics for guest networking
 			if ($plan->netmode != 'none') {
-				$vm_settings['net0'] = $plan->netmodel;
+				// Fixed MAC when the IP carries one: positional for QEMU, hwaddr for LXC
+				if (!empty($ip->mac)) {
+					$vm_settings['net0'] = ($plan->vmtype == 'lxc')
+						? $plan->netmodel . ',hwaddr=' . $ip->mac
+						: $plan->netmodel . '=' . $ip->mac;
+				} else {
+					$vm_settings['net0'] = $plan->netmodel;
+				}
 				if ($plan->netmode == 'bridge') {
 					$vm_settings['net0'] .= ',bridge=' . $plan->bridge . $plan->vmbr;
 				}
@@ -546,6 +592,9 @@ function pvewhmcs_CreateAccount($params) {
 					Capsule::table('tblhosting')
 						->where('id', $params['serviceid'])
 						->update(['dedicatedip' => $ip->ipaddress]);
+
+					// Firewall security group (MAC/IP filtering) for the new guest
+					pvewhmcs_apply_firewall_group($proxmox, $template_node, $vmid, $guest_type);
 					return true;
 				} else {
 					throw new Exception("Proxmox Error: Failed to initiate creation. Response: " . json_encode($response));
@@ -790,6 +839,7 @@ function pvewhmcs_TerminateAccount(array $params) {
 			// VM is no longer present on the cluster — already removed manually.
 			// Clean up the orphaned DB row so the VMID cannot match a future reused guest.
 			Capsule::table('mod_pvewhmcs_vms')->where('id', '=', $params['serviceid'])->delete();
+			pvewhmcs_release_ip($params['serviceid']);
 			return "success";
 		}
 
@@ -817,6 +867,7 @@ function pvewhmcs_TerminateAccount(array $params) {
 		if ($delete_response) {
 			// Delete the DB row now that the guest has been removed from PVE.
 			Capsule::table('mod_pvewhmcs_vms')->where('id', '=', $params['serviceid'])->delete();
+			pvewhmcs_release_ip($params['serviceid']);
 			return "success";
 		} else {
 			$response_message = isset($delete_response['errors']) ? json_encode($delete_response['errors']) : "Unknown Error, consider using Debug Mode.";
@@ -1669,4 +1720,47 @@ function time2format($s) {
 	}
 	return $str;
 }
+
+// IP POOL: free the IPv4 reserved by CreateAccount, so terminate returns it to the pool.
+function pvewhmcs_release_ip($serviceid) {
+	try {
+		Capsule::table('tblhosting')->where('id', '=', $serviceid)->update(array(
+			'dedicatedip' => '',
+			'assignedips' => '',
+		));
+	} catch (\Exception $e) {
+		// Non-fatal: the guest is already gone; the IP can be released manually.
+	}
+}
+
+// FIREWALL: enable MAC/IP filtering and attach the configured security group to a guest.
+// Silent on failure: a missing group must not roll back a successful provision.
+function pvewhmcs_apply_firewall_group($proxmox, $node, $vmid, $vtype) {
+	$group = function_exists('pvewhmcs_firewall_group') ? pvewhmcs_firewall_group() : '';
+	if ($group === '') {
+		return false;
+	}
+	$base = '/nodes/' . $node . '/' . $vtype . '/' . $vmid . '/firewall';
+	try {
+		$proxmox->put($base . '/options', array(
+			'enable' => 1,
+			'macfilter' => 1,
+			'ipfilter' => 1,
+		));
+		foreach ($proxmox->get($base . '/rules') as $rule) {
+			if (isset($rule['type'], $rule['action']) && $rule['type'] === 'group' && $rule['action'] === $group) {
+				return true;
+			}
+		}
+		$proxmox->post($base . '/rules', array(
+			'type' => 'group',
+			'action' => $group,
+			'enable' => 1,
+		));
+		return true;
+	} catch (\Throwable $e) {
+		return false;
+	}
+}
+
 ?>
