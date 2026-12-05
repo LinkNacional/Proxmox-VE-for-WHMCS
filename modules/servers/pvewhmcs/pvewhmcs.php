@@ -218,13 +218,28 @@ function pvewhmcs_CreateAccount_inner($params) {
 			unset($nodes);
 			// Find the next available VMID by checking if the VMID exists either for QEMU or LXC
 			$vmid = pvewhmcs_find_next_available_vmid($proxmox, $template_node, $vmid);
-			$vm_settings['newid'] = $vmid;
 			$vm_settings['name'] = "vps" . $params["serviceid"] . "-cus" . $params['clientsdetails']['userid'];
 			$vm_settings['full'] = true;
 			$vm_settings['target'] = $template_node;
-			// QEMU TEMPLATE - Conduct the VM CLONE from Template to Machine
-			$logrequest = '/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone' . $vm_settings;
-			$response = $proxmox->post('/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone', $vm_settings);
+
+			// The cluster can hand the same free id to two provisions at once, so
+			// retry the clone on the next id when Proxmox reports a collision.
+			$clone_attempts = 0;
+			while (true) {
+				$vm_settings['newid'] = $vmid;
+				$logrequest = '/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone' . $vm_settings;
+				try {
+					$response = $proxmox->post('/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone', $vm_settings);
+					break;
+				} catch (\Throwable $e) {
+					$clone_attempts++;
+					if ($clone_attempts >= 5 || stripos($e->getMessage(), 'already exists') === false) {
+						throw $e;
+					}
+					$vmid++;
+					sleep(1);
+				}
+			}
 
 			// DEBUG - Log the request parameters before it's fired
 			if (Capsule::table('mod_pvewhmcs')->where('id', '1')->value('debug_mode') == 1) {
