@@ -131,31 +131,35 @@ function pvewhmcs_CreateAccount($params) {
 	// Prepare the service config array
 	$vm_settings = array();
 
-	// Select an IP Address from Pool
-	$result = Capsule::select(
-    'SELECT i.ipaddress, i.mask, i.mac, p.gateway 
-     FROM mod_pvewhmcs_ip_addresses i 
-     INNER JOIN mod_pvewhmcs_ip_pools p ON (i.pool_id = p.id AND p.id = :pool_id) 
-     WHERE i.ipaddress NOT IN (
-        SELECT dedicatedip 
-        FROM tblhosting 
-        WHERE domainstatus IN ("Active", "Suspended", "Completed", "Pending")
-        AND dedicatedip != ""
-     ) 
-     LIMIT 1',
-    ['pool_id' => $params['configoption2']]
-	);
-
-	// Check if we actually found an IP before trying to access index [0]
-	if (!empty($result)) {
-		$ip = $result[0];
-		// Reserve early to avoid concurrent selection during long clones
-		Capsule::table('tblhosting')
-			->where('id', $params['serviceid'])
-			->update(['dedicatedip' => $ip->ipaddress]);
-	} else {
-		throw new Exception("No free IP addresses available in the selected pool.");
-	}
+	// Select an IP Address from Pool.
+	// Runs in a transaction with FOR UPDATE so two concurrent provisions cannot
+	// reserve the same address (the row lock serialises the selection).
+	$result = Capsule::connection()->transaction(function ($conn) use ($params) {
+		$rows = $conn->select(
+			'SELECT i.ipaddress, i.mask, i.mac, p.gateway
+			 FROM mod_pvewhmcs_ip_addresses i
+			 INNER JOIN mod_pvewhmcs_ip_pools p ON (i.pool_id = p.id AND p.id = ?)
+			 WHERE i.ipaddress NOT IN (
+				SELECT dedicatedip
+				FROM tblhosting
+				WHERE domainstatus IN ("Active", "Suspended", "Completed", "Pending")
+				AND dedicatedip != ""
+			 )
+			 ORDER BY i.id
+			 LIMIT 1
+			 FOR UPDATE',
+			[$params['configoption2']]
+		);
+		if (empty($rows)) {
+			throw new Exception("No free IP addresses available in the selected pool.");
+		}
+		$conn->update(
+			'UPDATE tblhosting SET dedicatedip = ? WHERE id = ?',
+			[$rows[0]->ipaddress, $params['serviceid']]
+		);
+		return $rows;
+	});
+	$ip = $result[0];
 	// Get the starting VMID from the config options
 	$vmid = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('start_vmid');
 
@@ -1311,59 +1315,23 @@ function pvewhmcs_vmStat($params) {
 // VNC: Console access to VM/CT via noVNC
 function pvewhmcs_noVNC($params) {
 	global $CONFIG;
-	// Check if VNC Secret is configured in Module Config, fail early if not. (#27)
-	if (strlen(Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret'))<15) {
+	// The console launcher authenticates the client and derives host/port/ticket
+	// server-side; this function only hands out the link for the service.
+	if (strlen(pvewhmcs_vnc_secret()) < 15) {
 		throw new Exception("PVEWHMCS Error: VNC Secret in Module Config either not set or not long enough. Recommend 20+ characters for security.");
 	}
-	
-	// Get server credentials and find guest node (VNC user lacks VM.Audit permission for /cluster/resources)
-	$serverip = $params["serverip"];
-	$serverport = $params["serverport"];
-	$proxmox_server = new PVE2_API($serverip, $params["serverusername"], "pam", $params["serverpassword"], $serverport, pvewhmcs_verify_ssl());
-	if (!$proxmox_server->login()) {
-		return 'Failed to prepare noVNC. Unable to connect to server.';
-	}
-	
-	// Early prep work - find guest and node using server credentials
-	$guest = Capsule::table('mod_pvewhmcs_vms')->where('id','=',$params['serviceid'])->first();
-	if ($guest === null) {
-		return "Error performing action. Unable to find guest linked to Service ID ({$params['serviceid']})";
-	}
-	$guest_node = pvewhmcs_find_guest_node($proxmox_server, $guest, $params['serviceid']);
-	if (empty($guest_node)) {
-		return 'Failed to prepare noVNC. Unable to determine node.';
-	}
-	
-	// Now use VNC credentials for the actual VNC proxy request (restricted permissions)
-	$vncusername = 'vnc';
-	$vncpassword = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret');
-	$proxmox = new PVE2_API($serverip, $vncusername, "pve", $vncpassword, $serverport, pvewhmcs_verify_ssl());
-	if ($proxmox->login()) {
-		$vm_vncproxy = $proxmox->post('/nodes/' . $guest_node . '/' . $guest->vtype . '/' . $guest->vmid . '/vncproxy', array('websocket' => '1'));
 
-		// Get both tickets prepared
-		$pveticket = $proxmox->getTicket();
-		$vncticket = $vm_vncproxy['ticket'];
-		// $path should only contain the actual path without any query parameters
-		$path = 'api2/json/nodes/' . $guest_node . '/' . $guest->vtype . '/' . $guest->vmid . '/vncwebsocket?port=' . $vm_vncproxy['port'] . '&vncticket=' . urlencode($vncticket);
-		// Get WHMCS base URL (including subdirectory)
-		$whmcs_base = rtrim($CONFIG['SystemURL'], '/');
-		// Construct the noVNC Router URL with the path already prepared now
-		$url = $whmcs_base . '/modules/servers/pvewhmcs/novnc_router.php?host=' . $serverip . '&port=' . $serverport . '&pveticket=' . urlencode($pveticket) . '&path=' . urlencode($path) . '&vncticket=' . urlencode($vncticket);
-		// Build and deliver the noVNC Router hyperlink for access
-		$vncreply = '<center style="background-color: green;"><strong style="color: white;">Console (noVNC) successfully prepared!<br><a href="' . $url . '" target="_blanK" style="color: Khaki;"><u>Click here to launch noVNC.</u></a></strong></center>';
-		return $vncreply;
-	} else {
-		$vncreply = 'Failed to prepare noVNC. Please contact Technical Support.';
-		return $vncreply;
-	}
+	$whmcs_base = rtrim($CONFIG['SystemURL'], '/');
+	$url = $whmcs_base . '/modules/servers/pvewhmcs/novnc_router.php?serviceid=' . (int) $params['serviceid'];
+
+	return '<center style="background-color: green;"><strong style="color: white;">Console (noVNC) successfully prepared!<br><a href="' . htmlspecialchars($url) . '" target="_blank" rel="noopener noreferrer" style="color: Khaki;"><u>Click here to launch noVNC.</u></a></strong></center>';
 }
 
 // VNC: Console access to VM/CT via SPICE
 function pvewhmcs_SPICE($params) {
 	global $CONFIG;
 	// Check if VNC Secret is configured in Module Config, fail early if not. (#27)
-	if (strlen(Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret'))<15) {
+	if (strlen(pvewhmcs_vnc_secret())<15) {
 		throw new Exception("PVEWHMCS Error: VNC Secret in Module Config either not set or not long enough. Recommend 20+ characters for security.");
 	}
 	
@@ -1386,7 +1354,7 @@ function pvewhmcs_SPICE($params) {
 	
 	// Now use VNC credentials for the actual SPICE proxy request (restricted permissions)
 	$vncusername = 'vnc';
-	$vncpassword = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret');
+	$vncpassword = pvewhmcs_vnc_secret();
 	$proxmox = new PVE2_API($serverip, $vncusername, "pve", $vncpassword, $params["serverport"], pvewhmcs_verify_ssl());
 	if ($proxmox->login()) {
 		$vm_vncproxy = $proxmox->post('/nodes/' . $guest_node . '/' . $guest->vtype . '/' . $guest->vmid . '/vncproxy', array('websocket' => '1'));
