@@ -1,6 +1,15 @@
 # Changelog
 All notable changes to Proxmox VE for WHMCS will be documented in this file.
 
+## [1.3.6] - 2026-12-04 - _"TLS Toggle"_
+
+### 🚀 Feature
+- TLS: Admin toggle to verify the Proxmox VE certificate on every API request (off by default)
+- Settings: `verify_ssl` column on `mod_pvewhmcs` with automatic upgrade
+
+### 🐛 Bug Fix
+- Config: unchecked Debug Mode no longer raises an undefined index notice on save
+
 ## [1.3.5] - 2026-05-13 - _"Ports and Consoles"_
 
 ### 🚀 Feature
