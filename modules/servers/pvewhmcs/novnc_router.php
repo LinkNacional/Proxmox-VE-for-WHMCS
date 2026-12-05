@@ -1,87 +1,111 @@
 <?php
 
-/*  
-    Proxmox VE for WHMCS - Addon/Server Modules for WHMCS (& PVE)
-    https://github.com/The-Network-Crew/Proxmox-VE-for-WHMCS/
-    File: /modules/servers/pvewhmcs/novnc_router.php (VNC)
+/*
+	Proxmox VE for WHMCS - Addon/Server Modules for WHMCS (& PVE)
+	https://github.com/The-Network-Crew/Proxmox-VE-for-WHMCS/
+	File: /modules/servers/pvewhmcs/novnc_router.php (VNC)
 
-    Copyright (C) The Network Crew Pty Ltd (TNC) & Co.
-
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
-
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-
-    You should have received a copy of the GNU General Public License
-    along with this program.  If not, see <https://www.gnu.org/licenses/>. 
+	Authenticated console launcher. The browser never supplies the PVE host,
+	port or ticket: they are derived from the WHMCS service and the PVE API
+	after the client session and the service ownership are checked.
 */
 
-// ---------------------------------------
-// Clear any existing PVEAuthCookie first
-// ---------------------------------------
-setcookie('PVEAuthCookie', '', [
-    'expires'  => time() - 3600,
-    'path'     => '/',
-    'domain'   => '',
-    'secure'   => true,
-    'httponly' => false,
-    'samesite' => 'None',
-]);
+require_once __DIR__ . '/../../../init.php';
+require_once __DIR__ . '/../../../modules/addons/pvewhmcs/proxmox.php';
+require_once __DIR__ . '/../../../modules/addons/pvewhmcs/settings.php';
 
-// ---------------------------------------
-// Check required GET parameters
-// ---------------------------------------
-if (!isset($_GET['pveticket'], $_GET['host'], $_GET['path'], $_GET['vncticket'])) {
-    echo 'Error: Missing required info to route your request. Please try again.';
-    exit;
+use Illuminate\Database\Capsule\Manager as Capsule;
+
+header('Referrer-Policy: no-referrer');
+header('Cache-Control: no-store, no-cache, must-revalidate');
+header('X-Content-Type-Options: nosniff');
+
+function pvewhmcs_router_deny($code, $msg) {
+	http_response_code($code);
+	header('Content-Type: text/plain; charset=utf-8');
+	echo $msg;
+	exit;
 }
 
-// ---------------------------------------
-// Assign GET parameters
-// ---------------------------------------
-$pveticket  = $_GET['pveticket'];
-$vncticket  = $_GET['vncticket'];
-$host       = $_GET['host'];
-$path       = $_GET['path'];
-$port       = $_GET['port'];
+if (empty($_SESSION['uid'])) {
+	pvewhmcs_router_deny(403, 'Forbidden: client session required.');
+}
 
-// ---------------------------------------
-// Determine main domain for cookie
-// ---------------------------------------
-$hostParts  = explode('.', $_SERVER['HTTP_HOST']);
-$mainDomain = implode('.', array_slice($hostParts, -2)); // example.com
+$uid = (int) $_SESSION['uid'];
+$serviceid = isset($_GET['serviceid']) ? (int) $_GET['serviceid'] : 0;
+if ($serviceid <= 0) {
+	pvewhmcs_router_deny(400, 'Missing serviceid.');
+}
 
-// ---------------------------------------
-// Set the PVEAuthCookie for Proxmox
-// ---------------------------------------
-setrawcookie('PVEAuthCookie', $pveticket, [
-    'expires'  => 0,
-    'path'     => '/',
-    'domain'   => '.' . $mainDomain,
-    'secure'   => true,
-    'httponly' => false,
-    'samesite' => 'None',
-]);
+$service = Capsule::table('tblhosting')->where('id', $serviceid)->where('userid', $uid)->first();
+if (!$service) {
+	pvewhmcs_router_deny(403, 'Forbidden: service does not belong to this client.');
+}
+if (!in_array($service->domainstatus, array('Active', 'Suspended'), true)) {
+	pvewhmcs_router_deny(403, 'Forbidden: service is not active.');
+}
 
-// ---------------------------------------
-// Build final noVNC URL
-// ---------------------------------------
-$hostname      = gethostbyaddr($host);
-$redirect_url  = './novnc/vnc.html?autoconnect=true&encrypt=true'
-               . '&host=' . $hostname
-               . '&port=' . $port
-               . '&password=' . urlencode($vncticket)
-               . '&path=' . urlencode($path);
+$guest = Capsule::table('mod_pvewhmcs_vms')->where('id', $serviceid)->first();
+if (!$guest) {
+	pvewhmcs_router_deny(404, 'No Proxmox guest linked to this service.');
+}
 
-// ---------------------------------------
-// Redirect to noVNC
-// ---------------------------------------
-header('Location: ' . $redirect_url);
+$server = Capsule::table('tblservers')->where('id', $service->server)->first();
+if (!$server) {
+	pvewhmcs_router_deny(500, 'Server configuration missing.');
+}
+
+$port = !empty($server->port) ? (int) $server->port : 8006;
+
+// Node lookup needs a user with VM.Audit: the server account, not the VNC one.
+try {
+	$api = new PVE2_API($server->hostname, $server->username, 'pam', decrypt($server->password), $port, pvewhmcs_verify_ssl());
+} catch (\Throwable $e) {
+	pvewhmcs_router_deny(500, 'Unable to initialise the PVE client.');
+}
+if (!$api->login()) {
+	pvewhmcs_router_deny(502, 'Unable to authenticate against Proxmox VE.');
+}
+
+$node = null;
+foreach ((array) $api->get('/cluster/resources?type=vm') as $res) {
+	if ((int) ($res['vmid'] ?? 0) === (int) $guest->vmid) {
+		$node = $res['node'] ?? null;
+		break;
+	}
+}
+if (!$node) {
+	pvewhmcs_router_deny(404, 'Guest not found on the cluster.');
+}
+
+$vnc_secret = pvewhmcs_vnc_secret();
+if ($vnc_secret === '') {
+	pvewhmcs_router_deny(500, 'VNC secret is not configured.');
+}
+
+try {
+	$vnc = new PVE2_API($server->hostname, 'vnc', 'pve', $vnc_secret, $port, pvewhmcs_verify_ssl());
+} catch (\Throwable $e) {
+	pvewhmcs_router_deny(500, 'Unable to initialise the VNC client.');
+}
+if (!$vnc->login()) {
+	pvewhmcs_router_deny(502, 'Unable to authenticate the VNC user.');
+}
+
+$vtype = ($guest->vtype === 'lxc') ? 'lxc' : 'qemu';
+$vmproxy = $vnc->post('/nodes/' . $node . '/' . $vtype . '/' . $guest->vmid . '/vncproxy', array('websocket' => '1'));
+if (empty($vmproxy['ticket'])) {
+	pvewhmcs_router_deny(502, 'Proxmox did not return a console ticket.');
+}
+
+$vncticket = $vmproxy['ticket'];
+$path = 'api2/json/nodes/' . $node . '/' . $vtype . '/' . $guest->vmid . '/vncwebsocket?port=' . (int) $vmproxy['port'] . '&vncticket=' . urlencode($vncticket);
+
+$url = './novnc/vnc.html?autoconnect=true&encrypt=true'
+	. '&host=' . rawurlencode($server->hostname)
+	. '&port=' . $port
+	. '&password=' . urlencode($vncticket)
+	. '&path=' . urlencode($path);
+
+header('Location: ' . $url, true, 302);
 exit;
-
-?>

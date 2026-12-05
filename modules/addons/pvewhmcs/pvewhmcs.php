@@ -34,6 +34,16 @@ require_once('proxmox.php');
 // DEP: Addon settings helpers (TLS verification toggle)
 require_once(__DIR__ . '/settings.php');
 
+// DEP: MAC address helper for IPv4 pool entries
+require_once(__DIR__ . '/Ipv4/Mac.php');
+
+// CSRF: hidden token field for every admin form in this addon.
+if (!function_exists('pvewhmcs_token_field')) {
+	function pvewhmcs_token_field() {
+		return '<input type="hidden" name="token" value="' . generate_token('plain') . '">';
+	}
+}
+
 // CONFIG: Declare key options to the WHMCS Addon Module framework.
 function pvewhmcs_config() {
 	$configarray = array(
@@ -48,7 +58,7 @@ function pvewhmcs_config() {
 
 // VERSION: also stored in repo/version (for update-available checker)
 function pvewhmcs_version(){
-	return "1.3.6";
+	return "1.3.7";
 }
 
 // WHMCS MODULE: ACTIVATION of the ADDON MODULE
@@ -164,6 +174,25 @@ function pvewhmcs_upgrade($vars) {
 		if (!$schema->hasColumn('mod_pvewhmcs', 'verify_ssl')) {
 			$schema->table('mod_pvewhmcs', function ($table) {
 				$table->boolean('verify_ssl')->default(0)->after('debug_mode');
+			});
+		}
+	}
+
+	// SQL Operations for v1.3.7 version
+	if (version_compare($currentlyInstalledVersion, '1.3.7', 'lt')) {
+		$schema = Capsule::schema();
+
+		// Optional MAC address bound to an IPv4 entry (MAC/IP enforcement)
+		if (!$schema->hasColumn('mod_pvewhmcs_ip_addresses', 'mac')) {
+			$schema->table('mod_pvewhmcs_ip_addresses', function ($table) {
+				$table->string('mac', 17)->nullable()->after('mask');
+			});
+		}
+
+		// Optional Proxmox firewall security group applied to new guests
+		if (!$schema->hasColumn('mod_pvewhmcs', 'firewall_group')) {
+			$schema->table('mod_pvewhmcs', function ($table) {
+				$table->string('firewall_group', 64)->nullable()->after('verify_ssl');
 			});
 		}
 	}
@@ -633,8 +662,8 @@ function pvewhmcs_output($vars) {
 			lxc_plan_edit($_GET['id']) ;
 	}
 
-	if($_GET['action']=='removeplan') {
-		remove_plan($_GET['id']) ;
+	if (isset($_POST['removeplan'])) {
+		remove_plan((int) $_POST['id']) ;
 	}
 
 
@@ -696,7 +725,7 @@ function pvewhmcs_output($vars) {
 			echo '<td>' . $vm->unpriv . '</td>';
 			echo '<td>
 			<a href="' . pvewhmcs_BASEURL . '&amp;tab=vmplans&amp;action=editplan&amp;id=' . $vm->id . '&amp;vmtype=' . $vm->vmtype . '"><img height="16" width="16" border="0" alt="Edit" src="images/edit.gif"></a>
-			<a href="' . pvewhmcs_BASEURL . '&amp;tab=vmplans&amp;action=removeplan&amp;id=' . $vm->id . '" onclick="return confirm(\'Plan will be deleted, continue?\')"><img height="16" width="16" border="0" alt="Edit" src="images/delete.gif"></a>
+			<form method="post" style="display:inline" onsubmit="return confirm(\'Plan will be deleted, continue?\')">' . pvewhmcs_token_field() . '<input type="hidden" name="removeplan" value="1"><input type="hidden" name="id" value="' . $vm->id . '"><button type="submit" style="border:0;background:none;padding:0"><img height="16" width="16" border="0" alt="Remove" src="images/delete.gif"></button></form>
 			</td>';
 			echo '</tr>';
 		}
@@ -730,14 +759,14 @@ function pvewhmcs_output($vars) {
 	if (isset($_POST['newIPpool'])) {
 		save_ip_pool() ;
 	}
-	if ($_GET['action']=='removeippool') {
-		removeIpPool($_GET['id']) ;
+	if (isset($_POST['removeippool'])) {
+		removeIpPool((int) $_POST['id']) ;
 	}
 	if ($_GET['action']=='list_ips') {
 		list_ips();
 	}
-	if ($_GET['action']=='removeip') {
-		removeip($_GET['id'],$_GET['pool_id']);
+	if (isset($_POST['removeip'])) {
+		removeip((int) $_POST['id'], (int) $_POST['pool_id']);
 	}
 	echo'
 	</div>
@@ -805,15 +834,15 @@ function pvewhmcs_output($vars) {
 	<div style="max-width:800px;">
 	<div style="background:#fff;border:1px solid #e0e0e0;border-radius:8px;padding:25px;">
 	<h3 style="margin:0 0 20px 0;color:#5c3d7a;font-weight:600;"><span style="font-size:24px;">&#9881;</span> Module Configuration</h3>
-	<form method="post">
+	<form method="post">' . pvewhmcs_token_field() . '
 	<table style="width:100%;border-collapse:collapse;">
 	<tr>
 		<td style="padding:15px 0;border-bottom:1px solid #eee;width:150px;vertical-align:top;">
 			<label style="font-weight:600;color:#333;">VNC Secret</label>
 		</td>
 		<td style="padding:15px 0;border-bottom:1px solid #eee;">
-			<input type="text" style="width:100%;max-width:300px;padding:8px 12px;border:1px solid #ddd;border-radius:4px;font-size:14px;" name="vnc_secret" id="vnc_secret" value="' . $config->vnc_secret . '">
-			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Password for <code style="background:#f4f0f7;padding:2px 6px;border-radius:3px;color:#5c3d7a;">vnc@pve</code> user. Required for VNC proxying. <a href="https://github.com/The-Network-Crew/Proxmox-VE-for-WHMCS/" target="_blank" style="color:#5c3d7a;"><u>View README</u></a></p>
+			<input type="password" autocomplete="new-password" style="width:100%;max-width:300px;padding:8px 12px;border:1px solid #ddd;border-radius:4px;font-size:14px;" name="vnc_secret" id="vnc_secret" value="" placeholder="leave blank to keep the current secret">
+			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Password for the <code style="background:#f4f0f7;padding:2px 6px;border-radius:3px;color:#5c3d7a;">vnc@pve</code> user, stored encrypted. Required for VNC proxying. Leave blank to keep the current value. <a href="https://github.com/The-Network-Crew/Proxmox-VE-for-WHMCS/" target="_blank" style="color:#5c3d7a;"><u>View README</u></a></p>
 		</td>
 	</tr>
 	<tr>
@@ -835,6 +864,15 @@ function pvewhmcs_output($vars) {
 				<span style="font-size:14px;color:#333;">Verify the Proxmox VE certificate on every API request</span>
 			</label>
 			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Requires a valid certificate whose SAN covers the hostname configured in WHMCS &gt; Servers; a self-signed certificate or an IP-only setup will fail to connect. Leave disabled until the certificate is verified.</p>
+		</td>
+	</tr>
+	<tr>
+		<td style="padding:15px 0;border-bottom:1px solid #eee;vertical-align:top;">
+			<label style="font-weight:600;color:#333;">Firewall Group</label>
+		</td>
+		<td style="padding:15px 0;border-bottom:1px solid #eee;">
+			<input type="text" style="width:100%;max-width:300px;padding:8px 12px;border:1px solid #ddd;border-radius:4px;font-size:14px;" name="firewall_group" value="' . htmlspecialchars((string) $config->firewall_group) . '">
+			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Proxmox security group (cluster firewall) attached to every guest created by this module, e.g. <code style="background:#f4f0f7;padding:2px 6px;border-radius:3px;color:#5c3d7a;">vps-padrao</code>. Empty disables it. The guest firewall is enabled with MAC and IP filtering when a group is set.</p>
 		</td>
 	</tr>
 	<tr>
@@ -986,6 +1024,7 @@ function pvewhmcs_output($vars) {
 function import_guest() {
 	$resultMsg = '';
 	if (!empty($_POST['import_existing_guest'])) {
+		check_token('plain');
 		$vmid = intval($_POST['import_vmid']);
 		$userid = intval($_POST['import_clientid']);
 		$productid = intval($_POST['import_productid']);
@@ -1071,7 +1110,7 @@ function import_guest() {
 
 	// Always show the form for easy further imports
 	if (!empty($resultMsg)) echo $resultMsg;
-	echo '<form method="post">';
+	echo '<form method="post">' . pvewhmcs_token_field() . '';
 	echo '<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">';
 	echo '<tr><td class="fieldlabel">PVE VMID</td><td class="fieldarea"><input type="text" name="import_vmid" required></td></tr>';
 	echo '<tr><td class="fieldlabel">Hostname</td><td class="fieldarea"><input type="text" name="import_hostname" required></td></tr>';
@@ -1110,17 +1149,25 @@ function import_guest() {
 
 // MODULE CONFIG: Commit changes to the database
 function save_config() {
+	check_token('plain');
+	$vnc_secret_value = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret');
+	$posted_secret = isset($_POST['vnc_secret']) ? trim($_POST['vnc_secret']) : '';
+	if ($posted_secret !== '') {
+		// decrypt() returns '' for a value that is not WHMCS ciphertext
+		$vnc_secret_value = (decrypt($posted_secret) !== '') ? $posted_secret : encrypt($posted_secret);
+	}
 	try {
 		Capsule::connection()->transaction(
-			function ($connectionManager)
+			function ($connectionManager) use ($vnc_secret_value)
 			{
 				/** @var \Illuminate\Database\Connection $connectionManager */
 				$connectionManager->table('mod_pvewhmcs')->update(
 					[
-						'vnc_secret' => $_POST['vnc_secret'],
+						'vnc_secret' => $vnc_secret_value,
 						'start_vmid' => $_POST['start_vmid'],
 						'debug_mode' => isset($_POST['debug_mode']) ? 1 : 0,
 						'verify_ssl' => isset($_POST['verify_ssl']) ? 1 : 0,
+						'firewall_group' => isset($_POST['firewall_group']) ? trim($_POST['firewall_group']) : '',
 					]
 				);
 			}
@@ -1136,7 +1183,7 @@ function save_config() {
 // MODULE FORM: Add new QEMU Plan
 function qemu_plan_add() {
 	echo '
-	<form method="post">
+	<form method="post">' . pvewhmcs_token_field() . '
 	<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">
 	<tr>
 	<td class="fieldlabel">Plan Title</td>
@@ -1452,7 +1499,7 @@ function qemu_plan_edit($id) {
 		return false ;
 	}
 	echo '
-	<form method="post">
+	<form method="post">' . pvewhmcs_token_field() . '
 	<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">
 	<tr>
 	<td class="fieldlabel">Plan Title</td>
@@ -1764,7 +1811,7 @@ function qemu_plan_edit($id) {
 // MODULE FORM: Add an LXC Plan
 function lxc_plan_add() {
 	echo '
-	<form method="post">
+	<form method="post">' . pvewhmcs_token_field() . '
 	<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">
 	<tr>
 	<td class="fieldlabel">Plan Title</td>
@@ -1906,7 +1953,7 @@ function lxc_plan_edit($id) {
 		return false ;
 	}
 	echo '
-	<form method="post">
+	<form method="post">' . pvewhmcs_token_field() . '
 	<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">
 	<tr>
 	<td class="fieldlabel">Plan Title</td>
@@ -2042,6 +2089,7 @@ function lxc_plan_edit($id) {
 
 // MODULE FORM ACTION: Save QEMU Plan
 function save_qemu_plan() {
+	check_token('plain');
 	try {
 		Capsule::connection()->transaction(
 			function ($connectionManager)
@@ -2089,6 +2137,7 @@ function save_qemu_plan() {
 
 // MODULE FORM ACTION: Update QEMU Plan
 function update_qemu_plan() {
+	check_token('plain');
 	Capsule::table('mod_pvewhmcs_plans')
 	->where('id', $_GET['id'])
 	->update(
@@ -2128,6 +2177,7 @@ function update_qemu_plan() {
 
 // MODULE FORM ACTION: Remove Plan
 function remove_plan($id) {
+	check_token('plain');
 	Capsule::table('mod_pvewhmcs_plans')->where('id', '=', $id)->delete();
 	header("Location: ".pvewhmcs_BASEURL."&tab=vmplans&action=planlist");
 	$_SESSION['pvewhmcs']['infomsg']['title']='Plan Deleted.' ;
@@ -2136,6 +2186,7 @@ function remove_plan($id) {
 
 // MODULE FORM ACTION: Save LXC Plan
 function save_lxc_plan() {
+	check_token('plain');
 	try {
 		Capsule::connection()->transaction(
 			function ($connectionManager)
@@ -2176,6 +2227,7 @@ function save_lxc_plan() {
 
 // MODULE FORM ACTION: Update LXC Plan
 function update_lxc_plan() {
+	check_token('plain');
 	Capsule::table('mod_pvewhmcs_plans')
 	->where('id', $_GET['id'])
 	->update(
@@ -2217,7 +2269,7 @@ function list_ip_pools() {
 		echo '<td>' . $pool->gateway . '</td>';
 		echo '<td>
 		<a href="' . pvewhmcs_BASEURL . '&amp;tab=ippools&amp;action=list_ips&amp;id=' . $pool->id . '"><img height="16" width="16" border="0" alt="Info" src="images/edit.gif"></a>
-		<a href="' . pvewhmcs_BASEURL . '&amp;tab=ippools&amp;action=removeippool&amp;id=' . $pool->id . '" onclick="return confirm(\'Pool and all IPv4 Addresses assigned to it will be deleted, continue?\')"><img height="16" width="16" border="0" alt="Remove" src="images/delete.gif"></a>
+		<form method="post" style="display:inline" onsubmit="return confirm(\'Pool and all IPv4 Addresses assigned to it will be deleted, continue?\')">' . pvewhmcs_token_field() . '<input type="hidden" name="removeippool" value="1"><input type="hidden" name="id" value="' . $pool->id . '"><button type="submit" style="border:0;background:none;padding:0"><img height="16" width="16" border="0" alt="Remove" src="images/delete.gif"></button></form>
 		</td>';
 		echo '</tr>';
 	}
@@ -2227,7 +2279,7 @@ function list_ip_pools() {
 // IP POOL FORM: Add IP Pool
 function add_ip_pool() {
 	echo '
-	<form method="post">
+	<form method="post">' . pvewhmcs_token_field() . '
 	<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">
 	<tr>
 	<td class="fieldlabel">Pool Title</td>
@@ -2248,6 +2300,7 @@ function add_ip_pool() {
 
 // IP POOL FORM ACTION: Save Pool
 function save_ip_pool() {
+	check_token('plain');
 	try {
 		Capsule::connection()->transaction(
 			function ($connectionManager)
@@ -2271,6 +2324,7 @@ function save_ip_pool() {
 
 // IP POOL FORM ACTION: Remove Pool
 function removeIpPool($id) {
+	check_token('plain');
 	Capsule::table('mod_pvewhmcs_ip_addresses')->where('pool_id', '=', $id)->delete();
 	Capsule::table('mod_pvewhmcs_ip_pools')->where('id', '=', $id)->delete();
 
@@ -2281,8 +2335,9 @@ function removeIpPool($id) {
 
 // IP POOL FORM ACTION: Add IP to Pool
 function add_ip_2_pool() {
+	check_token('plain');
 	require_once(ROOTDIR.'/modules/addons/pvewhmcs/Ipv4/Subnet.php');
-	echo '<form method="post">
+	echo '<form method="post">' . pvewhmcs_token_field() . '
 	<table class="form" border="0" cellpadding="3" cellspacing="1" width="100%">
 	<tr>
 	<td class="fieldlabel">IPv4 Pool</td>
@@ -2302,10 +2357,23 @@ function add_ip_2_pool() {
 	IPv4 prefix with CIDR e.g. 172.16.255.230/27, or for single /32 address don\'t use CIDR
 	</td>
 	</tr>
+	<tr>
+	<td class="fieldlabel">MAC Address</td>
+	<td class="fieldarea">
+	<input type="text" name="macaddress"/>
+	Optional. Bound to a single IPv4 address (ignored for CIDR blocks). Use the MAC required by the network provider, e.g. AA:BB:CC:DD:EE:FF
+	</td>
+	</tr>
 	</table>
 	<input type="submit" name="assignIP2pool" value="Add"/>
 	</form>';
 	if (isset($_POST['assignIP2pool'])) {
+		// Optional MAC, only meaningful for a single address
+		$macAddress = null;
+		if (!empty($_POST['macaddress'])) {
+			$macObj = Ipv4_Mac::fromString($_POST['macaddress']);
+			$macAddress = $macObj->toString();
+		}
 			// check if single IP address
 		if ((strpos($_POST['ipblock'],'/'))!=false) {
 			$subnet=Ipv4_Subnet::fromString($_POST['ipblock']);
@@ -2329,6 +2397,7 @@ function add_ip_2_pool() {
 						'pool_id' => $_POST['pool_id'],
 						'ipaddress' => $_POST['ipblock'],
 						'mask' => '255.255.255.255',
+						'mac' => $macAddress,
 					]
 				);
 			}
@@ -2348,6 +2417,7 @@ function list_ips() {
             <tr>
                 <th>IPv4 Address</th>
                 <th>Subnet Mask</th>
+                <th>MAC Address</th>
                 <th>Action</th>
             </tr>';
 
@@ -2364,6 +2434,7 @@ function list_ips() {
         echo '<tr>
                 <td>' . $ip->ipaddress . '</td>
                 <td>' . $ip->mask . '</td>
+                <td>' . (!empty($ip->mac) ? htmlspecialchars($ip->mac) : '-') . '</td>
                 <td>';
 
         if ($service) {
@@ -2372,9 +2443,7 @@ function list_ips() {
             echo 'In use: <a href="' . $serviceLink . '" target="_blank">Service #' . $service->id . '</a>';
         } else {
             // IP is free (not in tblhosting OR status is Terminated/Cancelled/Fraud/Pending)
-            echo '<a href="' . pvewhmcs_BASEURL . '&amp;tab=ippools&amp;action=removeip&amp;pool_id=' . $ip->pool_id . '&amp;id=' . $ip->id . '" onclick="return confirm(\'IPv4 Address will be deleted from the pool, continue?\')">
-                    <img height="16" width="16" border="0" alt="Edit" src="images/delete.gif">
-                  </a>';
+            echo '<form method="post" style="display:inline" onsubmit="return confirm(\'IPv4 Address will be deleted from the pool, continue?\')">' . pvewhmcs_token_field() . '<input type="hidden" name="removeip" value="1"><input type="hidden" name="pool_id" value="' . $ip->pool_id . '"><input type="hidden" name="id" value="' . $ip->id . '"><button type="submit" style="border:0;background:none;padding:0"><img height="16" width="16" border="0" alt="Remove" src="images/delete.gif"></button></form>';
         }
         
         echo '</td></tr>';
@@ -2384,6 +2453,7 @@ function list_ips() {
 
 // IP POOL FORM ACTION: Remove IP from Pool
 function removeip($id, $pool_id) {
+	check_token('plain');
 	Capsule::table('mod_pvewhmcs_ip_addresses')->where('id', '=', $id)->delete();
 	header("Location: " . pvewhmcs_BASEURL . "&tab=ippools&action=list_ips&id=" . $pool_id);
 	$_SESSION['pvewhmcs']['infomsg']['title'] = 'IPv4 Address deleted.';

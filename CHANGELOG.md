@@ -1,6 +1,28 @@
 # Changelog
 All notable changes to Proxmox VE for WHMCS will be documented in this file.
 
+## [1.3.7] - 2026-12-05 - _"MAC/IP e firewall"_
+
+### 🚀 Feature
+- IPv4 Pools: optional MAC address per IPv4, applied to the guest's net0 on create (QEMU positional, LXC hwaddr)
+- Firewall: optional Proxmox security group (Addons > Config), enabled with MAC and IP filtering on new guests
+- Plans: disk size is applied to cloned QEMU guests via resize
+
+### 🔒 Security
+- Console: novnc_router.php now requires an authenticated client session, checks that the service
+  belongs to that client and derives host, port and tickets server-side. It no longer sets
+  PVEAuthCookie on the parent domain and sends Referrer-Policy: no-referrer.
+- Addon forms carry CSRF tokens; plan/pool/address deletion is POST-only.
+- VNC secret is stored encrypted (WHMCS encrypt) and edited through a password field.
+
+### 🐛 Bug Fix
+- IPv4 allocation runs in a transaction with FOR UPDATE, so concurrent provisions cannot
+  reserve the same address
+- Terminate: the reserved IPv4 is released back to the pool
+- VMID: the /cluster/nextid probe now passes vmid as a query parameter
+- Firewall: the guest policy is set to ACCEPT; the datacenter default (DROP) left new guests
+  unreachable
+
 ## [1.3.6] - 2026-12-04 - _"TLS Toggle"_
 
 ### 🚀 Feature

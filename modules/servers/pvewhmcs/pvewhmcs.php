@@ -107,7 +107,28 @@ function pvewhmcs_ConfigOptions() {
 }
 
 // PVE API FUNCTION: Create the Service on the Hypervisor
+// Release the reserved IPv4 when provisioning fails before the guest exists,
+// so a failed create does not burn an address.
 function pvewhmcs_CreateAccount($params) {
+	try {
+		$result = pvewhmcs_CreateAccount_inner($params);
+		if ($result !== true) {
+			$guest = Capsule::table('mod_pvewhmcs_vms')->where('id', $params['serviceid'])->first();
+			if ($guest === null) {
+				pvewhmcs_release_ip($params['serviceid']);
+			}
+		}
+		return $result;
+	} catch (\Throwable $e) {
+		$guest = Capsule::table('mod_pvewhmcs_vms')->where('id', $params['serviceid'])->first();
+		if ($guest === null) {
+			pvewhmcs_release_ip($params['serviceid']);
+		}
+		throw $e;
+	}
+}
+
+function pvewhmcs_CreateAccount_inner($params) {
 	// Make sure "WHMCS Admin > Products/Services > Proxmox-based Service -> Plan + Pool" are set. Else, fail early. (Issue #36)
 	if (!isset($params['configoption1'], $params['configoption2'])) {
 		throw new Exception("PVEWHMCS Error: Missing Config. Service/Product WHMCS Config not saved (Plan/Pool not assigned to WHMCS Service type). Check Support/Health tab in Module Config for info. Quick and easy fix.");
@@ -131,31 +152,35 @@ function pvewhmcs_CreateAccount($params) {
 	// Prepare the service config array
 	$vm_settings = array();
 
-	// Select an IP Address from Pool
-	$result = Capsule::select(
-    'SELECT i.ipaddress, i.mask, p.gateway 
-     FROM mod_pvewhmcs_ip_addresses i 
-     INNER JOIN mod_pvewhmcs_ip_pools p ON (i.pool_id = p.id AND p.id = :pool_id) 
-     WHERE i.ipaddress NOT IN (
-        SELECT dedicatedip 
-        FROM tblhosting 
-        WHERE domainstatus IN ("Active", "Suspended", "Completed", "Pending")
-        AND dedicatedip != ""
-     ) 
-     LIMIT 1',
-    ['pool_id' => $params['configoption2']]
-	);
-
-	// Check if we actually found an IP before trying to access index [0]
-	if (!empty($result)) {
-		$ip = $result[0];
-		// Reserve early to avoid concurrent selection during long clones
-		Capsule::table('tblhosting')
-			->where('id', $params['serviceid'])
-			->update(['dedicatedip' => $ip->ipaddress]);
-	} else {
-		throw new Exception("No free IP addresses available in the selected pool.");
-	}
+	// Select an IP Address from Pool.
+	// Runs in a transaction with FOR UPDATE so two concurrent provisions cannot
+	// reserve the same address (the row lock serialises the selection).
+	$result = Capsule::connection()->transaction(function ($conn) use ($params) {
+		$rows = $conn->select(
+			'SELECT i.ipaddress, i.mask, i.mac, p.gateway
+			 FROM mod_pvewhmcs_ip_addresses i
+			 INNER JOIN mod_pvewhmcs_ip_pools p ON (i.pool_id = p.id AND p.id = ?)
+			 WHERE i.ipaddress NOT IN (
+				SELECT dedicatedip
+				FROM tblhosting
+				WHERE domainstatus IN ("Active", "Suspended", "Completed", "Pending")
+				AND dedicatedip != ""
+			 )
+			 ORDER BY i.id
+			 LIMIT 1
+			 FOR UPDATE',
+			[$params['configoption2']]
+		);
+		if (empty($rows)) {
+			throw new Exception("No free IP addresses available in the selected pool.");
+		}
+		$conn->update(
+			'UPDATE tblhosting SET dedicatedip = ? WHERE id = ?',
+			[$rows[0]->ipaddress, $params['serviceid']]
+		);
+		return $rows;
+	});
+	$ip = $result[0];
 	// Get the starting VMID from the config options
 	$vmid = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('start_vmid');
 
@@ -193,13 +218,28 @@ function pvewhmcs_CreateAccount($params) {
 			unset($nodes);
 			// Find the next available VMID by checking if the VMID exists either for QEMU or LXC
 			$vmid = pvewhmcs_find_next_available_vmid($proxmox, $template_node, $vmid);
-			$vm_settings['newid'] = $vmid;
 			$vm_settings['name'] = "vps" . $params["serviceid"] . "-cus" . $params['clientsdetails']['userid'];
 			$vm_settings['full'] = true;
 			$vm_settings['target'] = $template_node;
-			// QEMU TEMPLATE - Conduct the VM CLONE from Template to Machine
-			$logrequest = '/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone' . $vm_settings;
-			$response = $proxmox->post('/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone', $vm_settings);
+
+			// The cluster can hand the same free id to two provisions at once, so
+			// retry the clone on the next id when Proxmox reports a collision.
+			$clone_attempts = 0;
+			while (true) {
+				$vm_settings['newid'] = $vmid;
+				$logrequest = '/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone' . $vm_settings;
+				try {
+					$response = $proxmox->post('/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone', $vm_settings);
+					break;
+				} catch (\Throwable $e) {
+					$clone_attempts++;
+					if ($clone_attempts >= 5 || stripos($e->getMessage(), 'already exists') === false) {
+						throw $e;
+					}
+					$vmid++;
+					sleep(1);
+				}
+			}
 
 			// DEBUG - Log the request parameters before it's fired
 			if (Capsule::table('mod_pvewhmcs')->where('id', '1')->value('debug_mode') == 1) {
@@ -307,11 +347,47 @@ function pvewhmcs_CreateAccount($params) {
 					$cloned_tweaks['cipassword'] = $params['customfields']['Password'];
 				}
 
+				// MAC/IP binding: keep the rest of the template's net0 and swap only the MAC.
+				if (!empty($ip->mac)) {
+					$live_cfg = $proxmox->get('/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/config');
+					$net0 = isset($live_cfg['net0']) ? $live_cfg['net0'] : '';
+					if ($net0 !== '') {
+						$parts = explode(',', $net0);
+						if (strpos($parts[0], '=') !== false) {
+							list($net_model, ) = explode('=', $parts[0], 2);
+							$parts[0] = $net_model . '=' . $ip->mac;
+						} else {
+							$parts[0] = $parts[0] . '=' . $ip->mac;
+						}
+						$cloned_tweaks['net0'] = implode(',', $parts);
+					} else {
+						$cloned_tweaks['net0'] = 'virtio=' . $ip->mac . ',bridge=' . $plan->bridge . $plan->vmbr;
+					}
+				}
+
 				// Apply VM configuration on the node where the VM was cloned
 				$proxmox->post(
 					'/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/config',
 					$cloned_tweaks
 				);
+
+				// Plan disk size: cloned VMs keep the template's disk unless resized.
+				if (!empty($plan->disk)) {
+					$live_cfg = $proxmox->get('/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/config');
+					foreach (array('scsi0', 'virtio0', 'sata0', 'ide0') as $disk_key) {
+						if (empty($live_cfg[$disk_key]) || !preg_match('/size=(\d+)([MG])/i', $live_cfg[$disk_key], $m)) {
+							continue;
+						}
+						$current_gb = ($m[2] === 'G') ? (int) $m[1] : (int) ceil($m[1] / 1024);
+						if ((int) $plan->disk > $current_gb) {
+							$proxmox->put('/nodes/' . $template_node . '/qemu/' . $vm_settings['newid'] . '/resize', array('disk' => $disk_key, 'size' => (int) $plan->disk . 'G'));
+						}
+						break;
+					}
+				}
+
+				// Firewall security group (MAC/IP filtering) for the new guest
+				pvewhmcs_apply_firewall_group($proxmox, $template_node, $vm_settings['newid'], 'qemu');
 
 				// Start the VM only if onboot is enabled
 				if (!empty($plan->onboot)) {
@@ -344,6 +420,9 @@ function pvewhmcs_CreateAccount($params) {
 			$vm_settings['bwlimit'] = $plan->diskio;
 			$vm_settings['nameserver'] = '208.67.222.222 64.6.64.6';
 			$vm_settings['net0'] = 'name=eth0,bridge=' . $plan->bridge . $plan->vmbr . ',ip=' . $ip->ipaddress . '/' . mask2cidr($ip->mask) . ',gw=' . $ip->gateway . ',rate=' . $plan->netrate;
+			if (!empty($ip->mac)) {
+				$vm_settings['net0'] .= ',hwaddr=' . $ip->mac;
+			}
 			if (!empty($plan->ipv6) && $plan->ipv6 != '0') {
 				// Standard prep for the 2nd int.
 				$vm_settings['net1'] = 'name=eth1,bridge=' . $plan->bridge . $plan->vmbr . ',rate=' . $plan->netrate;
@@ -420,7 +499,14 @@ function pvewhmcs_CreateAccount($params) {
 
 			// NET: Config specifics for guest networking
 			if ($plan->netmode != 'none') {
-				$vm_settings['net0'] = $plan->netmodel;
+				// Fixed MAC when the IP carries one: positional for QEMU, hwaddr for LXC
+				if (!empty($ip->mac)) {
+					$vm_settings['net0'] = ($plan->vmtype == 'lxc')
+						? $plan->netmodel . ',hwaddr=' . $ip->mac
+						: $plan->netmodel . '=' . $ip->mac;
+				} else {
+					$vm_settings['net0'] = $plan->netmodel;
+				}
 				if ($plan->netmode == 'bridge') {
 					$vm_settings['net0'] .= ',bridge=' . $plan->bridge . $plan->vmbr;
 				}
@@ -546,6 +632,9 @@ function pvewhmcs_CreateAccount($params) {
 					Capsule::table('tblhosting')
 						->where('id', $params['serviceid'])
 						->update(['dedicatedip' => $ip->ipaddress]);
+
+					// Firewall security group (MAC/IP filtering) for the new guest
+					pvewhmcs_apply_firewall_group($proxmox, $template_node, $vmid, $guest_type);
 					return true;
 				} else {
 					throw new Exception("Proxmox Error: Failed to initiate creation. Response: " . json_encode($response));
@@ -556,10 +645,12 @@ function pvewhmcs_CreateAccount($params) {
 		} catch (PVE2_Exception $e) {
 			// Record the error in WHMCS's module log.
 			if (Capsule::table('mod_pvewhmcs')->where('id', '1')->value('debug_mode') == 1) {
+				$log_params = $params;
+				unset($log_params['serverpassword']);
 				logModuleCall(
 					'pvewhmcs',
 					__FUNCTION__,
-					$params,
+					$log_params,
 					$e->getMessage() . $e->getTraceAsString()
 				);
 			}
@@ -608,7 +699,7 @@ function pvewhmcs_find_next_available_vmid($proxmox, $node, $start_vmid) {
 		try {
 			// Ask Proxmox if this specific VMID is available
 			// If available, it returns the same VMID; if not, it throws an error
-			$resp = $proxmox->get('/cluster/nextid', ['vmid' => $vmid]);
+			$resp = $proxmox->get('/cluster/nextid?vmid=' . (int) $vmid);
 			$data = (is_array($resp) && array_key_exists('data', $resp)) ? $resp['data'] : $resp;
 
 			// Proxmox confirmed this VMID is available
@@ -654,10 +745,12 @@ function pvewhmcs_TestConnection(array $params) {
 		}
 	} catch (Exception $e) {
 		// Record the error in WHMCS's module log
+		$log_params = $params;
+		unset($log_params['serverpassword']);
 		logModuleCall(
 			'pvewhmcs',
 			__FUNCTION__,
-			$params,
+			$log_params,
 			$e->getMessage(),
 			$e->getTraceAsString()
 		);
@@ -786,6 +879,7 @@ function pvewhmcs_TerminateAccount(array $params) {
 			// VM is no longer present on the cluster — already removed manually.
 			// Clean up the orphaned DB row so the VMID cannot match a future reused guest.
 			Capsule::table('mod_pvewhmcs_vms')->where('id', '=', $params['serviceid'])->delete();
+			pvewhmcs_release_ip($params['serviceid']);
 			return "success";
 		}
 
@@ -813,6 +907,7 @@ function pvewhmcs_TerminateAccount(array $params) {
 		if ($delete_response) {
 			// Delete the DB row now that the guest has been removed from PVE.
 			Capsule::table('mod_pvewhmcs_vms')->where('id', '=', $params['serviceid'])->delete();
+			pvewhmcs_release_ip($params['serviceid']);
 			return "success";
 		} else {
 			$response_message = isset($delete_response['errors']) ? json_encode($delete_response['errors']) : "Unknown Error, consider using Debug Mode.";
@@ -1256,59 +1351,23 @@ function pvewhmcs_vmStat($params) {
 // VNC: Console access to VM/CT via noVNC
 function pvewhmcs_noVNC($params) {
 	global $CONFIG;
-	// Check if VNC Secret is configured in Module Config, fail early if not. (#27)
-	if (strlen(Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret'))<15) {
+	// The console launcher authenticates the client and derives host/port/ticket
+	// server-side; this function only hands out the link for the service.
+	if (strlen(pvewhmcs_vnc_secret()) < 15) {
 		throw new Exception("PVEWHMCS Error: VNC Secret in Module Config either not set or not long enough. Recommend 20+ characters for security.");
 	}
-	
-	// Get server credentials and find guest node (VNC user lacks VM.Audit permission for /cluster/resources)
-	$serverip = $params["serverip"];
-	$serverport = $params["serverport"];
-	$proxmox_server = new PVE2_API($serverip, $params["serverusername"], "pam", $params["serverpassword"], $serverport, pvewhmcs_verify_ssl());
-	if (!$proxmox_server->login()) {
-		return 'Failed to prepare noVNC. Unable to connect to server.';
-	}
-	
-	// Early prep work - find guest and node using server credentials
-	$guest = Capsule::table('mod_pvewhmcs_vms')->where('id','=',$params['serviceid'])->first();
-	if ($guest === null) {
-		return "Error performing action. Unable to find guest linked to Service ID ({$params['serviceid']})";
-	}
-	$guest_node = pvewhmcs_find_guest_node($proxmox_server, $guest, $params['serviceid']);
-	if (empty($guest_node)) {
-		return 'Failed to prepare noVNC. Unable to determine node.';
-	}
-	
-	// Now use VNC credentials for the actual VNC proxy request (restricted permissions)
-	$vncusername = 'vnc';
-	$vncpassword = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret');
-	$proxmox = new PVE2_API($serverip, $vncusername, "pve", $vncpassword, $serverport, pvewhmcs_verify_ssl());
-	if ($proxmox->login()) {
-		$vm_vncproxy = $proxmox->post('/nodes/' . $guest_node . '/' . $guest->vtype . '/' . $guest->vmid . '/vncproxy', array('websocket' => '1'));
 
-		// Get both tickets prepared
-		$pveticket = $proxmox->getTicket();
-		$vncticket = $vm_vncproxy['ticket'];
-		// $path should only contain the actual path without any query parameters
-		$path = 'api2/json/nodes/' . $guest_node . '/' . $guest->vtype . '/' . $guest->vmid . '/vncwebsocket?port=' . $vm_vncproxy['port'] . '&vncticket=' . urlencode($vncticket);
-		// Get WHMCS base URL (including subdirectory)
-		$whmcs_base = rtrim($CONFIG['SystemURL'], '/');
-		// Construct the noVNC Router URL with the path already prepared now
-		$url = $whmcs_base . '/modules/servers/pvewhmcs/novnc_router.php?host=' . $serverip . '&port=' . $serverport . '&pveticket=' . urlencode($pveticket) . '&path=' . urlencode($path) . '&vncticket=' . urlencode($vncticket);
-		// Build and deliver the noVNC Router hyperlink for access
-		$vncreply = '<center style="background-color: green;"><strong style="color: white;">Console (noVNC) successfully prepared!<br><a href="' . $url . '" target="_blanK" style="color: Khaki;"><u>Click here to launch noVNC.</u></a></strong></center>';
-		return $vncreply;
-	} else {
-		$vncreply = 'Failed to prepare noVNC. Please contact Technical Support.';
-		return $vncreply;
-	}
+	$whmcs_base = rtrim($CONFIG['SystemURL'], '/');
+	$url = $whmcs_base . '/modules/servers/pvewhmcs/novnc_router.php?serviceid=' . (int) $params['serviceid'];
+
+	return '<center style="background-color: green;"><strong style="color: white;">Console (noVNC) successfully prepared!<br><a href="' . htmlspecialchars($url) . '" target="_blank" rel="noopener noreferrer" style="color: Khaki;"><u>Click here to launch noVNC.</u></a></strong></center>';
 }
 
 // VNC: Console access to VM/CT via SPICE
 function pvewhmcs_SPICE($params) {
 	global $CONFIG;
 	// Check if VNC Secret is configured in Module Config, fail early if not. (#27)
-	if (strlen(Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret'))<15) {
+	if (strlen(pvewhmcs_vnc_secret())<15) {
 		throw new Exception("PVEWHMCS Error: VNC Secret in Module Config either not set or not long enough. Recommend 20+ characters for security.");
 	}
 	
@@ -1331,7 +1390,7 @@ function pvewhmcs_SPICE($params) {
 	
 	// Now use VNC credentials for the actual SPICE proxy request (restricted permissions)
 	$vncusername = 'vnc';
-	$vncpassword = Capsule::table('mod_pvewhmcs')->where('id', '1')->value('vnc_secret');
+	$vncpassword = pvewhmcs_vnc_secret();
 	$proxmox = new PVE2_API($serverip, $vncusername, "pve", $vncpassword, $params["serverport"], pvewhmcs_verify_ssl());
 	if ($proxmox->login()) {
 		$vm_vncproxy = $proxmox->post('/nodes/' . $guest_node . '/' . $guest->vtype . '/' . $guest->vmid . '/vncproxy', array('websocket' => '1'));
@@ -1665,4 +1724,52 @@ function time2format($s) {
 	}
 	return $str;
 }
+
+// IP POOL: free the IPv4 reserved by CreateAccount, so terminate returns it to the pool.
+function pvewhmcs_release_ip($serviceid) {
+	try {
+		Capsule::table('tblhosting')->where('id', '=', $serviceid)->update(array(
+			'dedicatedip' => '',
+			'assignedips' => '',
+		));
+	} catch (\Exception $e) {
+		// Non-fatal: the guest is already gone; the IP can be released manually.
+	}
+}
+
+// FIREWALL: enable MAC/IP filtering and attach the configured security group to a guest.
+// Silent on failure: a missing group must not roll back a successful provision.
+function pvewhmcs_apply_firewall_group($proxmox, $node, $vmid, $vtype) {
+	$group = function_exists('pvewhmcs_firewall_group') ? pvewhmcs_firewall_group() : '';
+	if ($group === '') {
+		return false;
+	}
+	$base = '/nodes/' . $node . '/' . $vtype . '/' . $vmid . '/firewall';
+	try {
+		// The datacenter default is policy_in=DROP, which with only outbound
+		// rules in the group would leave the guest unreachable. Accept inbound
+		// at the guest policy (the group still filters what it lists).
+		$proxmox->put($base . '/options', array(
+			'enable' => 1,
+			'macfilter' => 1,
+			'ipfilter' => 1,
+			'policy_in' => 'ACCEPT',
+			'policy_out' => 'ACCEPT',
+		));
+		foreach ($proxmox->get($base . '/rules') as $rule) {
+			if (isset($rule['type'], $rule['action']) && $rule['type'] === 'group' && $rule['action'] === $group) {
+				return true;
+			}
+		}
+		$proxmox->post($base . '/rules', array(
+			'type' => 'group',
+			'action' => $group,
+			'enable' => 1,
+		));
+		return true;
+	} catch (\Throwable $e) {
+		return false;
+	}
+}
+
 ?>
