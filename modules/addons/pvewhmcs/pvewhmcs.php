@@ -196,6 +196,14 @@ function pvewhmcs_upgrade($vars) {
 			});
 		}
 
+		// Default template VMID per plan, so an ordered service can be cloned
+		// without the client (or an admin) filling KVMTemplate by hand.
+		if (!$schema->hasColumn('mod_pvewhmcs_plans', 'template')) {
+			$schema->table('mod_pvewhmcs_plans', function ($table) {
+				$table->integer('template')->unsigned()->default(0)->after('title');
+			});
+		}
+
 		// Client console toggle (off until the WebSocket proxy exists)
 		if (!$schema->hasColumn('mod_pvewhmcs', 'console_enabled')) {
 			$schema->table('mod_pvewhmcs', function ($table) {
@@ -1327,7 +1335,14 @@ function qemu_plan_add() {
 	</td>
 	</tr>
 	<tr>
-	<td class="fieldlabel">CPU - Limit</td>
+	<td class="fieldlabel">Template VMID</td>
+	<td class="fieldarea">
+	<input type="text" size="8" name="template" id="template" value="0">
+	QEMU template cloned to create the guest when the service has no KVMTemplate custom field. 0 disables it.
+	</td>
+	</tr>
+	<tr>
+	<td class="fieldlabel">CPU Limit</td>
 	<td class="fieldarea">
 	<input type="text" size="8" name="cpulimit" id="cpulimit" value="0" required>
 	Limit of CPU Usage. Note if the Server has 2 CPUs, it has total of "2" CPU time. Value "0" indicates no CPU limit.
@@ -1644,7 +1659,14 @@ function qemu_plan_edit($id) {
 	</td>
 	</tr>
 	<tr>
-	<td class="fieldlabel">CPU - Limit</td>
+	<td class="fieldlabel">Template VMID</td>
+	<td class="fieldarea">
+	<input type="text" size="8" name="template" id="template" value="' . (int) $plan->template . '">
+	QEMU template cloned to create the guest when the service has no KVMTemplate custom field. 0 disables it.
+	</td>
+	</tr>
+	<tr>
+	<td class="fieldlabel">CPU Limit</td>
 	<td class="fieldarea">
 	<input type="text" size="8" name="cpulimit" id="cpulimit" value="' . $plan->cpulimit . '" required>
 	Limit of CPU usage. Note if the computer has 2 CPUs, it has total of "2" CPU time. Value "0" indicates no CPU limit.
@@ -2118,6 +2140,7 @@ function save_qemu_plan() {
 				$connectionManager->table('mod_pvewhmcs_plans')->insert(
 					[
 						'title' => $_POST['title'],
+						'template' => isset($_POST['template']) ? (int) $_POST['template'] : 0,
 						'vmtype' => 'kvm',
 						'ostype' => $_POST['ostype'],
 						'cpus' => $_POST['cpus'],
@@ -2163,6 +2186,7 @@ function update_qemu_plan() {
 	->update(
 		[
 			'title' => $_POST['title'],
+			'template' => isset($_POST['template']) ? (int) $_POST['template'] : 0,
 			'vmtype' => 'kvm',
 			'ostype' => $_POST['ostype'],
 			'cpus' => $_POST['cpus'],

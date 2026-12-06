@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS `mod_pvewhmcs_plans` (
   `balloon` int(10) DEFAULT '0',
   `unpriv` tinyint(1) unsigned DEFAULT 0,
   `ssh-keys` varchar(100) DEFAULT '',
+  `template` int(10) unsigned DEFAULT 0,
   PRIMARY KEY (`id`)
 );
 CREATE TABLE IF NOT EXISTS `mod_pvewhmcs_ssh_keys` (

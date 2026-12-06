@@ -187,7 +187,12 @@ function pvewhmcs_CreateAccount_inner($params) {
 	////////////////////
 	// CREATE IF QEMU //
 	////////////////////
-	if (!empty($params['customfields']['KVMTemplate'])) {
+	// Template VMID: per-service custom field wins, plan default as fallback.
+	$template_vmid = !empty($params['customfields']['KVMTemplate'])
+		? $params['customfields']['KVMTemplate']
+		: (!empty($plan->template) ? $plan->template : '');
+
+	if (!empty($template_vmid)) {
 		// QEMU TEMPLATE - CREATION LOGIC
 		$proxmox = new PVE2_API($serverip, $serverusername, "pam", $serverpassword, $serverport, pvewhmcs_verify_ssl());
 		if ($proxmox->login()) {
@@ -197,7 +202,7 @@ function pvewhmcs_CreateAccount_inner($params) {
 				$template_node = $params['customfields']['TPL_Node_QEMU'];
 			} else {
 				// AUTO-DISCOVERY: Find where the template lives
-				$template_node = pvewhmcs_find_node_by_vmid($proxmox, $params['customfields']['KVMTemplate']);
+				$template_node = pvewhmcs_find_node_by_vmid($proxmox, $template_vmid);
 			}
 
 			// DEBUG: Log Node Selection logic
@@ -227,9 +232,9 @@ function pvewhmcs_CreateAccount_inner($params) {
 			$clone_attempts = 0;
 			while (true) {
 				$vm_settings['newid'] = $vmid;
-				$logrequest = '/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone' . $vm_settings;
+				$logrequest = '/nodes/' . $template_node . '/qemu/' . $template_vmid . '/clone' . $vm_settings;
 				try {
-					$response = $proxmox->post('/nodes/' . $template_node . '/qemu/' . $params['customfields']['KVMTemplate'] . '/clone', $vm_settings);
+					$response = $proxmox->post('/nodes/' . $template_node . '/qemu/' . $template_vmid . '/clone', $vm_settings);
 					break;
 				} catch (\Throwable $e) {
 					$clone_attempts++;
@@ -534,8 +539,12 @@ function pvewhmcs_CreateAccount_inner($params) {
 			}
 		}
 
-		$vm_settings['cpuunits'] = $plan->cpuunits;
-		$vm_settings['cpulimit'] = $plan->cpulimit;
+		if (!empty($plan->cpuunits)) {
+			$vm_settings['cpuunits'] = max(1, (int) $plan->cpuunits);
+		}
+		if (!empty($plan->cpulimit)) {
+			$vm_settings['cpulimit'] = (int) $plan->cpulimit;
+		}
 		$vm_settings['memory'] = $plan->memory;
 
 		////////////////////////////////////////////////////
