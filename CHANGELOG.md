@@ -9,6 +9,8 @@ All notable changes to Proxmox VE for WHMCS will be documented in this file.
 - Plans: disk size is applied to cloned QEMU guests via resize
 
 ### 🔒 Security
+- Client console is gated by a new "Client Console" toggle (off by default). The browser cannot
+  reach PVE:8006 behind the firewall, so the console stays hidden until the WebSocket proxy ships.
 - Console: novnc_router.php now requires an authenticated client session, checks that the service
   belongs to that client and derives host, port and tickets server-side. It no longer sets
   PVEAuthCookie on the parent domain and sends Referrer-Policy: no-referrer.

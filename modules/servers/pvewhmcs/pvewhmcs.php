@@ -1142,8 +1142,10 @@ function pvewhmcs_ClientAreaCustomButtonArray() {
 		"<i class='fa fa-2x fa-stop'></i>  Hard Stop" => "vmStop",
 		"<i class='fa fa-2x fa-chart-bar'></i>  Statistics" => "vmStat",
 		"<i class='fa fa-2x fa-search'></i>  Check Status" => "vmCheck",
-		"<img src='./modules/servers/pvewhmcs/img/novnc.png'/> noVNC (HTML5)" => "noVNC",
 	);
+	if (function_exists('pvewhmcs_console_enabled') && pvewhmcs_console_enabled()) {
+		$buttonarray["<img src='./modules/servers/pvewhmcs/img/novnc.png'/> noVNC (HTML5)"] = "noVNC";
+	}
 	return $buttonarray;
 }
 
@@ -1353,6 +1355,9 @@ function pvewhmcs_noVNC($params) {
 	global $CONFIG;
 	// The console launcher authenticates the client and derives host/port/ticket
 	// server-side; this function only hands out the link for the service.
+	if (function_exists('pvewhmcs_console_enabled') && !pvewhmcs_console_enabled()) {
+		throw new Exception("PVEWHMCS Error: client console is disabled in the module configuration.");
+	}
 	if (strlen(pvewhmcs_vnc_secret()) < 15) {
 		throw new Exception("PVEWHMCS Error: VNC Secret in Module Config either not set or not long enough. Recommend 20+ characters for security.");
 	}

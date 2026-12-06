@@ -6,9 +6,10 @@ CREATE TABLE IF NOT EXISTS `mod_pvewhmcs` (
   `debug_mode` tinyint(1) unsigned DEFAULT 0,
   `verify_ssl` tinyint(1) unsigned NOT NULL DEFAULT 0,
   `firewall_group` varchar(64) DEFAULT NULL,
+  `console_enabled` tinyint(1) unsigned NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`)
 );
-INSERT IGNORE INTO `mod_pvewhmcs` (`id`, `config`, `vnc_secret`, `debug_mode`, `verify_ssl`, `firewall_group`) VALUES	(1, NULL, NULL, 0, 0, NULL);
+INSERT IGNORE INTO `mod_pvewhmcs` (`id`, `config`, `vnc_secret`, `debug_mode`, `verify_ssl`, `firewall_group`, `console_enabled`) VALUES	(1, NULL, NULL, 0, 0, NULL, 0);
 CREATE TABLE IF NOT EXISTS `mod_pvewhmcs_ip_addresses` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `pool_id` int(11) NOT NULL DEFAULT 0,

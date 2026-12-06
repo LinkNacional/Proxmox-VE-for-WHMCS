@@ -195,6 +195,13 @@ function pvewhmcs_upgrade($vars) {
 				$table->string('firewall_group', 64)->nullable()->after('verify_ssl');
 			});
 		}
+
+		// Client console toggle (off until the WebSocket proxy exists)
+		if (!$schema->hasColumn('mod_pvewhmcs', 'console_enabled')) {
+			$schema->table('mod_pvewhmcs', function ($table) {
+				$table->boolean('console_enabled')->default(0)->after('firewall_group');
+			});
+		}
 	}
 }
 
@@ -877,6 +884,18 @@ function pvewhmcs_output($vars) {
 	</tr>
 	<tr>
 		<td style="padding:15px 0;vertical-align:top;">
+			<label style="font-weight:600;color:#333;">Client Console</label>
+		</td>
+		<td style="padding:15px 0;">
+			<label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
+				<input type="checkbox" name="console_enabled" value="1" '. ($config->console_enabled=="1" ? "checked" : "") .' style="width:18px;height:18px;">
+				<span style="font-size:14px;color:#333;">Show the noVNC console button in the client area</span>
+			</label>
+			<p style="margin:8px 0 0 0;font-size:13px;color:#666;">Keep it off unless the client browser can reach the PVE WebSocket endpoint. In the supported topology PVE sits behind a firewall, so this requires the WebSocket proxy. The VNC secret must also be at least 15 characters.</p>
+		</td>
+	</tr>
+	<tr>
+		<td style="padding:15px 0;vertical-align:top;">
 			<label style="font-weight:600;color:#333;">Debug Mode</label>
 		</td>
 		<td style="padding:15px 0;">
@@ -1168,6 +1187,7 @@ function save_config() {
 						'debug_mode' => isset($_POST['debug_mode']) ? 1 : 0,
 						'verify_ssl' => isset($_POST['verify_ssl']) ? 1 : 0,
 						'firewall_group' => isset($_POST['firewall_group']) ? trim($_POST['firewall_group']) : '',
+						'console_enabled' => isset($_POST['console_enabled']) ? 1 : 0,
 					]
 				);
 			}

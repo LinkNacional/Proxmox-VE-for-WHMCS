@@ -73,4 +73,23 @@ if (!function_exists('pvewhmcs_vnc_secret')) {
 	}
 }
 
+
+// SETTING: expose the client console (noVNC). Off by default: the browser
+// cannot reach PVE:8006 in the supported topology, so the console stays
+// disabled until the WebSocket proxy (1.3.8) is in place.
+if (!function_exists('pvewhmcs_console_enabled')) {
+	function pvewhmcs_console_enabled() {
+		try {
+			if (!class_exists('\Illuminate\Database\Capsule\Manager')) {
+				return false;
+			}
+			return (bool) \Illuminate\Database\Capsule\Manager::table('mod_pvewhmcs')
+				->where('id', '1')
+				->value('console_enabled');
+		} catch (\Exception $e) {
+			return false;
+		}
+	}
+}
+
 ?>
