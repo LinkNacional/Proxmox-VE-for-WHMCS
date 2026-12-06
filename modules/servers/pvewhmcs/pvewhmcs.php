@@ -1218,7 +1218,13 @@ function pvewhmcs_fetch_rrd_stat($proxmox, $node, $vtype, $vmid, $timeframe, $ds
 // OUTPUT: Module output to the Client Area
 function pvewhmcs_ClientArea($params) {
 	// Retrieve virtual machine info from table mod_pvewhmcs_vms
-	$guest=Capsule::table('mod_pvewhmcs_vms')->where('id','=',$params['serviceid'])->get()[0] ;
+	$guest = Capsule::table('mod_pvewhmcs_vms')->where('id', '=', $params['serviceid'])->first();
+
+	// Service exists but the guest has not been provisioned yet (order pending, or
+	// the create failed). Render a message instead of throwing in the client area.
+	if ($guest === null) {
+		return '<div class="alert alert-info">Este serviço ainda está sendo provisionado. Os detalhes da máquina virtual aparecem aqui assim que a criação terminar. Se persistir, abra um ticket.</div>';
+	}
 	
 	// Gather access credentials for PVE, as these are no longer passed for Client Area
 	$pveservice=Capsule::table('tblhosting')->find($params['serviceid']) ;
